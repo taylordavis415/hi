@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Force Reader Dashboard</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <style>
+    body {
+      margin: 0;
+      font-family: Arial, sans-serif;
+      background: #e8f5e9;
+      color: #222;
+      transition: background-color 0.3s ease;
+    }
+
+    body.overload {
+      background: #ffebee;
+    }
+
+    .container {
+      max-width: 1000px;
+      margin: 0 auto;
+      padding: 24px;
+    }
+
+    .card {
+      background: white;
+      border-radius: 16px;
+      padding: 20px;
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12);
+      margin-bottom: 20px;
+    }
+
+    h1 {
+      margin-top: 0;
+      text-align: center;
+    }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+      justify-content: center;
+    }
+
+    button, select, input {
+      padding: 10px 14px;
+      border-radius: 10px;
+      border: 1px solid #ccc;
+      font-size: 15px;
+    }
+
+    button {
+      cursor: pointer;
+      background: #1976d2;
+      color: white;
+      border: none;
+    }
+
+    button:hover {
+      background: #125ca1;
+    }
+
+    button.secondary {
+      background: #555;
+    }
+
+    button.secondary:hover {
+      background: #333;
+    }
+
+    .reading {
+      text-align: center;
+      font-size: 42px;
+      font-weight: bold;
+      margin: 12px 0;
+    }
+
+    .status {
+      text-align: center;
+      font-size: 18px;
+      font-weight: bold;
+    }
+
+    .safe {
+      color: #2e7d32;
+    }
+
+    .danger {
+      color: #c62828;
+    }
+
+    canvas {
+      width: 100% !important;
+      height: 420px !important;
+    }
+
+    .note {
+      font-size: 14px;
+      color: #555;
+      line-height: 1.5;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>USB Force Reader Dashboard</h1>
+
+    <div class="card controls">
+      <button id="connectBtn">Connect USB Serial</button>
+
+      <label>
+        Port:
+        <select id="portSelect">
+          <option>No port selected</option>
+        </select>
+      </label>
+
+      <label>
+        Units:
+        <select id="unitToggle">
+          <option value="grams">Grams</option>
+          <option value="ounces">Ounces</option>
+        </select>
+      </label>
+
+      <label>
+        Overload Threshold (g):
+        <input id="thresholdInput" type="number" value="500" min="0" />
+      </label>
+
+      <button id="exportBtn" class="secondary">Export Last 60 Seconds CSV</button>
+    </div>
+
+    <div class="card">
+      <div id="reading" class="reading">0.00 g</div>
+      <div id="status" class="status safe">Safe</div>
+    </div>
+
+    <div class="card">
+      <canvas id="forceChart"></canvas>
+    </div>
+
+    <div class="card note">
+      <strong>Expected serial data format:</strong> one numeric force/weight reading per line, in grams. Example: <code>123.4</code><br />
+      This must be run in a browser that supports Web Serial, usually Chrome or Edge, from HTTPS or localhost.
+    </div>
+  </div>
+
+  <script>
+    const connectBtn = document.getElementById("connectBtn");
+    const exportBtn = document.getElementById("exportBtn");
+    const portSelect = document.getElementById("portSelect");
+    const unitToggle = document.getElementById("unitToggle");
+    const thresholdInput = document.getElementById("thresholdInput");
+    const readingDisplay = document.getElementById("reading");
+    const statusDisplay = document.getElementById("status");
+
+    let port;
+    let reader;
+    let keepReading = true;
+    let dataLog = [];
+    let lastStableDingTime = 0;
+    let recentReadings = [];
+
+    const GRAMS_TO_OUNCES = 0.035274;
+
+    const chart = new Chart(document.getElementById("forceChart"), {
+      type: "line",
+      data: {
+        labels: [],
+        datasets: [{
+          label: "Force Reading",
+          data: [],
+          borderWidth: 2,
+          tension: 0.25,
+          pointRadius: 0
+        }]
+      },
+      options: {
+        responsive: true,
+        animation: false,
+        scales: {
+          x: {
+            title: {
+              display: true,
+              text: "Time"
+            }
+          },
+          y: {
+            title: {
+              display: true,
+              text: "Weight"
+            },
+            beginAtZero: true
+          }
+        }
+      }
+    });
+
+    function convertUnits(grams) {
+      return unitToggle.value === "ounces" ? grams * GRAMS_TO_OUNCES : grams;
+    }
+
+    function getUnitLabel() {
+      return unitToggle.value === "ounces" ? "oz" : "g";
+    }
+
+    function updateDisplay(grams) {
+      const converted = convertUnits(grams);
+      const unit = getUnitLabel();
+      const threshold = Number(thresholdInput.value);
+
+      readingDisplay.textContent = `${converted.toFixed(2)} ${unit}`;
+
+      if (grams > threshold) {
+        document.body.classList.add("overload");
+        statusDisplay.textContent = "OVERLOAD WARNING";
+        statusDisplay.className = "status danger";
+      } else {
+        document.body.classList.remove("overload");
+        statusDisplay.textContent = "Safe";
+        statusDisplay.className = "status safe";
+      }
+    }
+
+    function updateChart(grams) {
+      const now = new Date();
+      const displayValue = convertUnits(grams);
+      const unit = getUnitLabel();
+
+      chart.data.labels.push(now.toLocaleTimeString());
+      chart.data.datasets[0].data.push(displayValue);
+      chart.data.datasets[0].label = `Force Reading (${unit})`;
+      chart.options.scales.y.title.text = `Weight (${unit})`;
+
+      if (chart.data.labels.length > 120) {
+        chart.data.labels.shift();
+        chart.data.datasets[0].data.shift();
+      }
+
+      chart.update();
+    }
+
+    function logData(grams) {
+      const now = Date.now();
+      dataLog.push({ timestamp: now, grams });
+      dataLog = dataLog.filter(row => now - row.timestamp <= 60000);
+    }
+
+    function isStable(grams) {
+      recentReadings.push(grams);
+
+      if (recentReadings.length > 8) {
+        recentReadings.shift();
+      }
+
+      if (recentReadings.length < 8) {
+        return false;
+      }
+
+      const max = Math.max(...recentReadings);
+      const min = Math.min(...recentReadings);
+      return max - min < 2;
+    }
+
+    function playDing() {
+      const audioContext = new AudioContext();
+      const oscillator = audioContext.createOscillator();
+      const gainNode = audioContext.createGain();
+
+      oscillator.type = "sine";
+      oscillator.frequency.setValueAtTime(880, audioContext.currentTime);
+      gainNode.gain.setValueAtTime(0.2, audioContext.currentTime);
+      gainNode.gain.exponentialRampToValueAtTime(0.001, audioContext.currentTime + 0.35);
+
+      oscillator.connect(gainNode);
+      gainNode.connect(audioContext.destination);
+
+      oscillator.start();
+      oscillator.stop(audioContext.currentTime + 0.35);
+    }
+
+    function checkStableDing(grams) {
+      const now = Date.now();
+
+      if (isStable(grams) && now - lastStableDingTime > 4000) {
+        playDing();
+        lastStableDingTime = now;
+      }
+    }
+
+    function handleReading(rawLine) {
+      const grams = Number(rawLine.trim());
+
+      if (Number.isNaN(grams)) {
+        return;
+      }
+
+      updateDisplay(grams);
+      updateChart(grams);
+      logData(grams);
+      checkStableDing(grams);
+    }
+
+    async function connectSerial() {
+      if (!("serial" in navigator)) {
+        alert("Web Serial is not supported in this browser. Try Chrome or Edge.");
+        return;
+      }
+
+      try {
+        port = await navigator.serial.requestPort();
+        await port.open({ baudRate: 9600 });
+
+        portSelect.innerHTML = "<option>USB serial port connected</option>";
+        connectBtn.textContent = "Connected";
+        connectBtn.disabled = true;
+
+        readSerialData();
+      } catch (error) {
+        console.error(error);
+        alert("Could not connect to the USB serial port.");
+      }
+    }
+
+    async function readSerialData() {
+      const textDecoder = new TextDecoderStream();
+      const readableStreamClosed = port.readable.pipeTo(textDecoder.writable);
+      reader = textDecoder.readable.getReader();
+
+      let buffer = "";
+
+      try {
+        while (keepReading) {
+          const { value, done } = await reader.read();
+
+          if (done) {
+            break;
+          }
+
+          buffer += value;
+          const lines = buffer.split("\n");
+          buffer = lines.pop();
+
+          for (const line of lines) {
+            handleReading(line);
+          }
+        }
+      } catch (error) {
+        console.error("Serial read error:", error);
+      } finally {
+        reader.releaseLock();
+        await readableStreamClosed.catch(() => {});
+      }
+    }
+
+    function exportCSV() {
+      const unit = getUnitLabel();
+      const csvRows = [`timestamp,grams,${unit}`];
+
+      dataLog.forEach(row => {
+        const readableTime = new Date(row.timestamp).toISOString();
+        const converted = convertUnits(row.grams);
+        csvRows.push(`${readableTime},${row.grams.toFixed(2)},${converted.toFixed(2)}`);
+      });
+
+      const csvBlob = new Blob([csvRows.join("\n")], { type: "text/csv" });
+      const url = URL.createObjectURL(csvBlob);
+      const link = document.createElement("a");
+
+      link.href = url;
+      link.download = "force_readings_last_60_seconds.csv";
+      link.click();
+
+      URL.revokeObjectURL(url);
+    }
+
+    unitToggle.addEventListener("change", () => {
+      chart.data.datasets[0].data = dataLog.map(row => convertUnits(row.grams));
+      chart.data.labels = dataLog.map(row => new Date(row.timestamp).toLocaleTimeString());
+      chart.data.datasets[0].label = `Force Reading (${getUnitLabel()})`;
+      chart.options.scales.y.title.text = `Weight (${getUnitLabel()})`;
+      chart.update();
+
+      if (dataLog.length > 0) {
+        updateDisplay(dataLog[dataLog.length - 1].grams);
+      }
+    });
+
+    connectBtn.addEventListener("click", connectSerial);
+    exportBtn.addEventListener("click", exportCSV);
+  </script>
+</body>
+</html>
